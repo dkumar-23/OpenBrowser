@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-/// Agent identity: first-class per context.md requirement.
+/// Agent identity used for runtime authorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AgentId(pub Uuid);
 
@@ -129,15 +129,19 @@ pub trait CredentialBroker: Send + Sync {
         if identity.human.is_nil() {
             return Err(BrokerError::NilHumanLineage);
         }
+        if !identity.delegation_chain.is_coherent(&identity.agent_id, &identity.human)
+            || identity.delegation_chain.is_expired() {
+            return Err(BrokerError::InvalidDelegation);
+        }
         Ok(self.issue_with_ttl(&identity.agent_id, scope, ttl_seconds))
     }
 
     /// Validate with agent + scope binding: the handle must have been issued
-    /// to this exact agent for this exact scope. Default: binding ignored,
-    /// delegates to `validate()` for backward compatibility.
+    /// to this exact agent for this exact scope. Default: deny unless the broker implements binding checks.
     fn validate_for(&self, agent: &AgentId, scope: &str, handle: &AuthHandle) -> bool {
         let _ = (agent, scope);
-        self.validate(handle)
+        let _ = handle;
+        false
     }
 }
 
@@ -146,12 +150,14 @@ pub trait CredentialBroker: Send + Sync {
 pub enum BrokerError {
     /// The identity has no real human authority (nil HumanId) behind it.
     NilHumanLineage,
+    InvalidDelegation,
 }
 
 impl std::fmt::Display for BrokerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BrokerError::NilHumanLineage => write!(f, "nil human lineage rejected"),
+            BrokerError::InvalidDelegation => write!(f, "invalid or expired delegation"),
         }
     }
 }
@@ -297,7 +303,7 @@ mod tests {
         assert_eq!(identity.human, HumanId::nil());
         match broker.issue_for_identity(&identity, "read", None) {
             Err(BrokerError::NilHumanLineage) => {}
-            Ok(_) => panic!("nil-human lineage must be rejected at issue"),
+            other => panic!("nil-human lineage must be rejected at issue: {:?}", other),
         }
     }
 
@@ -307,6 +313,33 @@ mod tests {
         let identity = AgentIdentity::new(HumanId(Uuid::new_v4()));
         let h = broker.issue_for_identity(&identity, "read", Some(3600)).expect("real human must be accepted");
         assert!(broker.validate_for(&identity.agent_id, "read", &h));
+    }
+
+    #[test]
+    fn broker_rejects_invalid_and_expired_delegation() {
+        let broker = InMemoryBroker::default();
+        let mut identity = AgentIdentity::new(HumanId::new());
+        identity.delegation_chain = chain(vec![(AgentId::new(), identity.agent_id, None)]);
+        assert!(matches!(broker.issue_for_identity(&identity, "read", None),
+            Err(BrokerError::InvalidDelegation)));
+        identity.delegation_chain = chain(vec![(AgentId(identity.human.0), identity.agent_id,
+            Some(chrono::Utc::now() - chrono::Duration::seconds(1)))]);
+        assert!(matches!(broker.issue_for_identity(&identity, "read", None),
+            Err(BrokerError::InvalidDelegation)));
+    }
+
+    #[test]
+    fn default_bound_validation_denies_unbound_broker() {
+        struct LegacyBroker;
+        impl CredentialBroker for LegacyBroker {
+            fn issue(&self, _: &AgentId, _: &str) -> AuthHandle { AuthHandle::new("legacy") }
+            fn revoke(&self, _: &AuthHandle) -> bool { true }
+            fn validate(&self, _: &AuthHandle) -> bool { true }
+        }
+        let broker = LegacyBroker;
+        let agent = AgentId::new();
+        let handle = broker.issue(&agent, "read");
+        assert!(!broker.validate_for(&agent, "read", &handle));
     }
 
     #[test]
